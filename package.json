@@ -1,0 +1,21 @@
+{
+  "name": "multilingual-typographic-portrait",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive multilingual typographic portrait creator with view-only shareable links (React + Vite + HTML5 Canvas).",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.0.0"
+  }
+}
