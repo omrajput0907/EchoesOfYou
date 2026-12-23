@@ -175,6 +175,16 @@ export function renderCroppedSource(sourceEl, crop, maxAnalysisSide) {
   return canvas;
 }
 
+/**
+ * Render a compact cropped JPEG data URL for optional consented server backup
+ * (only sent when the user explicitly opts in during hosted short-link creation).
+ */
+export function exportCroppedPhotoDataUrl(sourceEl, crop, maxSide = 960, quality = 0.78) {
+  if (!sourceEl || !crop) return null;
+  const canvas = renderCroppedSource(sourceEl, crop, maxSide);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
 export function analyzeImage(sourceEl, crop, options = {}) {
   const opts = Object.assign({
     contrast: 1.18,

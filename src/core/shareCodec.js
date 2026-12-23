@@ -169,12 +169,17 @@ export async function createPortableShareUrl(payload) {
 
 /**
  * Save payload to `/api/shares` and return a short URL (`/?v=<id>`).
+ * Optional `sourceImageDataUrl` is only sent when `consentSavePhoto` is explicitly true.
  */
-export async function createShortShareUrl(payload) {
+export async function createShortShareUrl(payload, options = {}) {
+  const reqBody = options.consentSavePhoto && options.sourceImageDataUrl
+    ? { ...payload, consentSavePhoto: true, sourceImageDataUrl: options.sourceImageDataUrl }
+    : payload;
+
   const resp = await fetch('/api/shares', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(reqBody)
   });
   if (!resp.ok) {
     let msg = 'Short link server unavailable.';

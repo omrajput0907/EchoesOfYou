@@ -809,6 +809,8 @@ function CreatorStudio({ notify, onPreviewPayload }) {
       <ShareModal
         isOpen={shareOpen}
         analysis={analysis}
+        sourceEl={sourceEl}
+        crop={crop}
         userText={userText}
         sourceLang={sourceLang}
         translations={translations}

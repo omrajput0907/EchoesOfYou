@@ -7,10 +7,13 @@ import {
   saveSentShare,
   deleteSentShare
 } from '../core/shareCodec.js';
+import { exportCroppedPhotoDataUrl } from '../core/imageProcessor.js';
 
 export function ShareModal({
   isOpen,
   analysis,
+  sourceEl,
+  crop,
   userText,
   sourceLang,
   translations,
@@ -25,6 +28,7 @@ export function ShareModal({
   const [fromName, setFromName] = useState('');
   const [note, setNote] = useState('');
   const [allowDownload, setAllowDownload] = useState(false);
+  const [savePhotoCopy, setSavePhotoCopy] = useState(false);
   const [linkType, setLinkType] = useState('auto'); // 'auto' (short w/ portable fallback) | 'portable'
   const [creating, setCreating] = useState(false);
   const [result, setResult] = useState(null); // { url, mode, payload, note? }
@@ -56,10 +60,16 @@ export function ShareModal({
         shareOut = await createPortableShareUrl(payload);
       } else {
         try {
-          shareOut = await createShortShareUrl(payload);
+          const sourceImageDataUrl = savePhotoCopy && sourceEl && crop
+            ? exportCroppedPhotoDataUrl(sourceEl, crop, 960, 0.78)
+            : null;
+          shareOut = await createShortShareUrl(payload, {
+            consentSavePhoto: savePhotoCopy,
+            sourceImageDataUrl
+          });
         } catch (_err) {
           shareOut = await createPortableShareUrl(payload);
-          fallbackNotice = 'No share server detected — created a portable self-contained link instead.';
+          fallbackNotice = 'Short link database unavailable — created a portable self-contained link instead.';
         }
       }
 
@@ -235,10 +245,29 @@ export function ShareModal({
                 <span className="switch__track" />
               </label>
             </div>
+
+            {linkType !== 'portable' && (
+              <div className="toggle-row share-toggle-box">
+                <div>
+                  <span className="control-label">Save Cropped Photo Backup</span>
+                  <p className="control-note">Stores a copy of the cropped photo in private server storage (never shown to recipients).</p>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={savePhotoCopy}
+                    onChange={(e) => setSavePhotoCopy(e.target.checked)}
+                  />
+                  <span className="switch__track" />
+                </label>
+              </div>
+            )}
           </div>
 
           <div className="crop-privacy-note">
-            Privacy &amp; view-only guarantee: Recipients <strong>never</strong> receive your original photograph or any editing tools — only a compact low-resolution color/luminance map, your words, and translations rendered purely as interactive typography.
+            Privacy &amp; view-only guarantee: {linkType === 'portable'
+              ? <>Portable links keep everything inside the URL hash with no server storage.</>
+              : <>Short links save your phrase, translations, dedication note, and compact low-res color map in our database (plus a private photo copy only if toggled above).</>} Recipients <strong>never</strong> receive your original photograph or any editing tools.
           </div>
 
           {result && (
