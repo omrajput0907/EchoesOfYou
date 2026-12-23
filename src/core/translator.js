@@ -1,6 +1,8 @@
 /**
- * Custom text file loader & client-side multilingual translator (MyMemory API).
- * Includes Unicode script validation, neural MT preference, caching, and cancellation.
+ * Custom text file loader & client-side multilingual translator.
+ * Uses the built-in 110+ language phrasebook first for instant, authentic native-script hits,
+ * then falls back to MyMemory API with strict spam/junk filtering, Unicode script validation,
+ * caching, and cancellation.
  */
 import {
   MAX_TEXT_LENGTH,
@@ -9,9 +11,20 @@ import {
   detectLanguageCode,
   sanitizeUserText
 } from './phrases.js';
+import { lookupPhrasebook } from './phrasebook.js';
 
-const CACHE_KEY = 'tp_translations_v1';
+const CACHE_KEY = 'tp_translations_v2'; // bumped to drop any stale/bad cached TM entries
 const memoryCache = new Map();
+
+const JUNK_REGEX = /^(test\s*value|test|testing|asdf+|qwerty|lorem(\s+ipsum)?|undefined|null|nan|n\/a|none|error|invalid|sample|example|placeholder|foo|bar|baz|todo|tbd|xxx+|dummy|temp|unknown|no\s+translation|warning|quota|mymemory)$/i;
+
+const NON_LATIN_SCRIPTS = new Set([
+  'devanagari', 'gujarati', 'bengali', 'gurmukhi', 'oriya',
+  'tamil', 'telugu', 'kannada', 'malayalam', 'sinhala',
+  'arabic', 'hebrew', 'thai', 'lao', 'khmer', 'myanmar',
+  'georgian', 'armenian', 'ethiopic', 'cyrillic', 'greek',
+  'jp', 'kr', 'sc', 'tc'
+]);
 
 function loadPersistentCache() {
   try {
@@ -93,24 +106,29 @@ function cleanCandidate(str, addedPeriod) {
 function isValidTranslation(candidate, sourceText, sourceLang, targetLang) {
   if (!candidate) return false;
   if (candidate.length > MAX_TEXT_LENGTH * 2.4) return false;
-  if (/https?:\/\/|<[^>]+>|\{[^}]+\}/i.test(candidate)) return false;
+  if (/https?:\/\/|<[^>]+>|\{[^}]+\}|\[[^\]]{1,20}\]/i.test(candidate)) return false;
 
   const srcNorm = sourceText.toLowerCase().replace(/[.!?,;:'"“”‘’]/g, '').trim();
   const candNorm = candidate.toLowerCase().replace(/[.!?,;:'"“”‘’।۔。]/g, '').trim();
   if (!candNorm) return false;
+
+  // Block common crowdsourced TM spam (like "testvalue"!)
+  if (JUNK_REGEX.test(candNorm) && !JUNK_REGEX.test(srcNorm)) return false;
+  if (/testvalue|mymemory\s*warning|query\s*length|limit\s*exceeded/i.test(candNorm)) return false;
+
   if (sourceLang !== targetLang && candNorm === srcNorm) return false;
 
   const lang = LANGUAGE_MAP[targetLang];
   if (!lang) return false;
 
-  if (['hi', 'gu', 'ja', 'ko', 'ar'].includes(targetLang)) {
+  if (NON_LATIN_SCRIPTS.has(lang.script)) {
     if (!lang.scriptRegex.test(candidate)) return false;
     const latinRuns = candidate.match(/[A-Za-z]{4,}/g);
     if (latinRuns && latinRuns.length > 0) return false;
   }
 
   const ratio = candidate.length / Math.max(1, sourceText.length);
-  if (sourceText.length >= 4 && (ratio < 0.18 || ratio > 4.2)) return false;
+  if (sourceText.length >= 4 && (ratio < 0.16 || ratio > 4.4)) return false;
   return true;
 }
 
@@ -149,13 +167,15 @@ function pickBestMyMemoryMatch(data, sourceText, sourceLang, targetLang, addedPe
 async function fetchMyMemory(queryText, srcCode, targetCode, addedPeriod, signal) {
   const srcLang = LANGUAGE_MAP[srcCode];
   const tgtLang = LANGUAGE_MAP[targetCode];
+  const srcApi = (srcLang && srcLang.apiCode) || srcCode;
+  const tgtApi = (tgtLang && tgtLang.apiCode) || targetCode;
   const pair = addedPeriod && srcLang && tgtLang
     ? `${srcLang.bcp47}|${tgtLang.bcp47}`
-    : `${srcCode}|${targetCode}`;
+    : `${srcApi}|${tgtApi}`;
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(queryText)}&langpair=${encodeURIComponent(pair)}&mt=1`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7500);
+  const timer = setTimeout(() => controller.abort(), 7000);
   const onOuterAbort = () => controller.abort();
   if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
 
@@ -172,8 +192,33 @@ async function fetchMyMemory(queryText, srcCode, targetCode, addedPeriod, signal
   }
 }
 
+export function getInstantTranslations(sourceText, sourceLang) {
+  const clean = sanitizeUserText(sourceText, MAX_TEXT_LENGTH).text;
+  const src = sourceLang || detectLanguageCode(clean);
+  const pack = lookupPhrasebook(clean);
+  const out = {};
+  if (pack) {
+    for (const [k, v] of Object.entries(pack)) {
+      if (k !== src && v && LANGUAGE_MAP[k]) out[k] = v;
+    }
+  }
+  const cacheKey = `${src}\u0000${clean.toLowerCase()}`;
+  const cached = memoryCache.get(cacheKey);
+  if (cached) {
+    for (const [k, v] of Object.entries(cached)) {
+      if (k !== src && v && isValidTranslation(v, clean, src, k)) {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
 export async function translateOne(text, srcCode, targetCode, signal) {
   if (srcCode === targetCode) return text;
+  const pack = lookupPhrasebook(text);
+  if (pack && pack[targetCode]) return pack[targetCode];
+
   let res = await fetchMyMemory(text, srcCode, targetCode, false, signal);
   if (!res && !(signal && signal.aborted)) {
     const withPeriod = text.endsWith('.') ? text : text + '.';
@@ -186,18 +231,27 @@ export async function translateAll(sourceText, sourceLang, targetCodes, opts = {
   const onUpdate = opts.onUpdate || (() => {});
   const signal = opts.signal || null;
   const force = !!opts.force;
+  const skipNetworkIfPack = opts.skipNetworkIfPack !== false;
 
   const clean = sanitizeUserText(sourceText, MAX_TEXT_LENGTH).text;
   const src = sourceLang || detectLanguageCode(clean);
   const cacheKey = `${src}\u0000${clean.toLowerCase()}`;
   const cached = Object.assign({}, memoryCache.get(cacheKey) || {});
-  const results = Object.assign({}, cached);
+  const instant = getInstantTranslations(clean, src);
+  const pack = lookupPhrasebook(clean);
+  const results = Object.assign({}, cached, instant);
   results[src] = clean;
 
-  const queue = targetCodes.filter((code) => code !== src && (force || !results[code]));
+  const queue = targetCodes.filter((code) => {
+    if (code === src) return false;
+    if (pack && pack[code] && !force) return false;
+    if (pack && skipNetworkIfPack && !force) return false;
+    return force || !results[code];
+  });
+
   for (const code of targetCodes) {
     if (code === src) onUpdate(code, clean, 'original');
-    else if (results[code] && !force) onUpdate(code, results[code], 'cached');
+    else if (results[code] && (!force || (pack && pack[code]))) onUpdate(code, results[code], pack && pack[code] ? 'ok' : 'cached');
   }
 
   const runWorker = async () => {
@@ -217,7 +271,7 @@ export async function translateAll(sourceText, sourceLang, targetCodes, opts = {
   };
 
   const workers = [];
-  for (let i = 0; i < Math.min(3, queue.length); i++) workers.push(runWorker());
+  for (let i = 0; i < Math.min(4, queue.length); i++) workers.push(runWorker());
   await Promise.all(workers);
 
   if (!(signal && signal.aborted) && Object.keys(cached).length > 0) {
@@ -229,8 +283,5 @@ export async function translateAll(sourceText, sourceLang, targetCodes, opts = {
 }
 
 export function getCachedTranslations(sourceText, sourceLang) {
-  const clean = sanitizeUserText(sourceText, MAX_TEXT_LENGTH).text;
-  const src = sourceLang || detectLanguageCode(clean);
-  const cacheKey = `${src}\u0000${clean.toLowerCase()}`;
-  return Object.assign({}, memoryCache.get(cacheKey) || {});
+  return getInstantTranslations(sourceText, sourceLang);
 }

@@ -3,12 +3,15 @@ import {
   MAX_TEXT_LENGTH,
   LANGUAGES,
   LANGUAGE_MAP,
+  PRIORITY_LANGUAGE_CODES,
+  ALL_LANGUAGE_CODES,
   detectLanguageCode,
   sanitizeUserText,
   buildPhraseEntry,
   slugify
 } from './core/phrases.js';
 import { readTextFile, translateAll, getCachedTranslations } from './core/translator.js';
+import { lookupPhrasebook } from './core/phrasebook.js';
 import { loadImageFromFile, createDefaultCrop, analyzeImage } from './core/imageProcessor.js';
 import { generatePortrait, exportPortraitPNG } from './core/typographyEngine.js';
 import { PortraitCanvasRenderer } from './core/canvasRenderer.js';
@@ -22,17 +25,19 @@ import { ShareModal } from './components/ShareModal.jsx';
 import { ViewerShell } from './components/ViewerShell.jsx';
 import { GenerationOverlay } from './components/GenerationOverlay.jsx';
 import { ToastContainer } from './components/ToastContainer.jsx';
+import { HoverLens, updateHoverLensNode, buildHoverLensInfo } from './components/HoverLens.jsx';
 
 const INITIAL_SETTINGS = {
   mode: 'chiaroscuro',
-  targetPhrases: 6500,
-  density: 1.0,
+  colorMode: 'color',
+  targetPhrases: 11000,
+  density: 1.25,
   fontSizeScale: 1.0,
   contrast: 1.18,
-  detail: 0.95,
-  vignette: 0.60,
+  detail: 1.05,
+  vignette: 0.22,
   multilingual: true,
-  originalShare: 0.25,
+  originalShare: 0.12,
   hoverEnabled: true,
   exportWidth: 3600
 };
@@ -142,6 +147,8 @@ function CreatorStudio({ notify, onPreviewPayload }) {
   const translateAbortRef = useRef(null);
   const sourceUrlRef = useRef(null);
   const dismissedHintRef = useRef(false);
+  const hoverLensRef = useRef(null);
+  const hoverInfoRef = useRef(null);
 
   const [view, setView] = useState('landing'); // 'landing' | 'explore'
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -165,7 +172,7 @@ function CreatorStudio({ notify, onPreviewPayload }) {
   const [settings, setSettings] = useState(INITIAL_SETTINGS);
 
   const [zoomPercent, setZoomPercent] = useState(100);
-  const [hintText, setHintText] = useState('Zoom out to see the bigger picture.');
+  const [hintText, setHintText] = useState('Zoom in to explore the words up close.');
   const [hintVisible, setHintVisible] = useState(false);
   const [progress, setProgress] = useState({ visible: false, pct: 0, label: 'Preparing portrait…', sub: '' });
   const isBusyRef = useRef(false);
@@ -184,14 +191,21 @@ function CreatorStudio({ notify, onPreviewPayload }) {
     const renderer = new PortraitCanvasRenderer(canvasRef.current, {
       onCameraChange: (cam) => {
         setZoomPercent(Math.round(cam.zoomRatio * 100));
-        if (viewRef.current === 'explore' && !dismissedHintRef.current && cam.zoomRatio < 1.38) {
+        if (viewRef.current === 'explore' && !dismissedHintRef.current && cam.zoomRatio > 1.45) {
           dismissedHintRef.current = true;
           setHintVisible(false);
         }
       },
-      onHoverWord: (wd) => {
-        if (viewRef.current !== 'explore' || !rendererRef.current?.portrait) return;
+      onHoverWord: (wd, sx, sy) => {
+        if (viewRef.current !== 'explore' || !rendererRef.current?.portrait) {
+          hoverInfoRef.current = null;
+          updateHoverLensNode(hoverLensRef.current, null, 0, 0);
+          return;
+        }
         if (wd) {
+          const info = buildHoverLensInfo(wd, rendererRef.current.portrait, LANGUAGE_MAP);
+          hoverInfoRef.current = info;
+          updateHoverLensNode(hoverLensRef.current, info, sx, sy);
           const meta = rendererRef.current.portrait.phraseTextsById[wd.phraseId];
           const lang = LANGUAGE_MAP[wd.lang];
           if (meta && lang) {
@@ -199,20 +213,27 @@ function CreatorStudio({ notify, onPreviewPayload }) {
             setHintVisible(true);
             return;
           }
+        } else {
+          hoverInfoRef.current = null;
+          updateHoverLensNode(hoverLensRef.current, null, 0, 0);
         }
-        if (!dismissedHintRef.current && (rendererRef.current?.getZoomRatio() || 1) > 1.55) {
-          setHintText('Zoom out to see the bigger picture.');
+        if (!dismissedHintRef.current && (rendererRef.current?.getZoomRatio() || 1) < 1.35) {
+          setHintText('Zoom in to explore the words up close.');
           setHintVisible(true);
         } else {
           setHintVisible(false);
         }
+      },
+      onHoverMove: (sx, sy) => {
+        if (viewRef.current !== 'explore' || !hoverInfoRef.current) return;
+        updateHoverLensNode(hoverLensRef.current, hoverInfoRef.current, sx, sy);
       }
     });
     rendererRef.current = renderer;
 
-    // Wait briefly for web fonts to settle
+    // Wait briefly for web fonts to settle (multi-script font pack)
     if (document.fonts && document.fonts.ready) {
-      Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]).then(() => {
+      Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 2800))]).then(() => {
         renderer.requestRender();
       });
     }
@@ -254,10 +275,11 @@ function CreatorStudio({ notify, onPreviewPayload }) {
       const cached = getCachedTranslations(nextText, detected);
       const nextTrans = { [detected]: nextText };
       const nextStatus = { [detected]: 'original' };
+      const pack = lookupPhrasebook(nextText);
       for (const [k, v] of Object.entries(cached)) {
         if (k !== detected && v) {
           nextTrans[k] = v;
-          nextStatus[k] = 'cached';
+          nextStatus[k] = pack && pack[k] ? 'ok' : 'cached';
         }
       }
       setTranslations(nextTrans);
@@ -345,11 +367,31 @@ function CreatorStudio({ notify, onPreviewPayload }) {
   const ensureTranslations = useCallback(async (phrase, srcCode, targetCodes, force = false) => {
     const clean = sanitizeUserText(phrase, MAX_TEXT_LENGTH).text;
     if (!clean) return {};
-    const targets = targetCodes.filter((c) => c !== srcCode);
+    const pack = lookupPhrasebook(clean);
+    const baseTargets = targetCodes.filter((c) => c !== srcCode);
+    // When using a built-in phrasebook word (e.g., "hello", "love"), populate ALL 110+ languages instantly.
+    // For unknown custom phrases on initial auto-translate, cap to priority 32 diverse-script languages for speed
+    // (unless user explicitly clicks "Translate All" which passes force = true).
+    const targets = (!force && !pack && baseTargets.length > 36)
+      ? baseTargets.filter((c) => PRIORITY_LANGUAGE_CODES.includes(c))
+      : baseTargets;
+
     const currTrans = { ...translationsRef.current };
     const currStatus = { ...langStatusRef.current };
-    const needFetch = targets.filter((c) => force || (!currTrans[c] && currStatus[c] !== 'manual'));
 
+    if (pack) {
+      for (const c of baseTargets) {
+        if (pack[c] && !currTrans[c] && currStatus[c] !== 'manual') {
+          currTrans[c] = pack[c];
+          currStatus[c] = 'ok';
+        }
+      }
+      setTranslations((prev) => ({ ...currTrans, ...prev }));
+      setLangStatus((prev) => ({ ...currStatus, ...prev }));
+      if (!force) return currTrans;
+    }
+
+    const needFetch = targets.filter((c) => force || (!currTrans[c] && currStatus[c] !== 'manual'));
     if (needFetch.length === 0) return currTrans;
 
     if (translateAbortRef.current) translateAbortRef.current.abort();
@@ -407,7 +449,7 @@ function CreatorStudio({ notify, onPreviewPayload }) {
   }, [notify]);
 
   const generatePortraitFlow = useCallback(async ({
-    viewMode = 'closeup',
+    viewMode = 'fullface',
     forceTranslate = false,
     overrideCrop = null,
     overrideSeed = null
@@ -458,6 +500,7 @@ function CreatorStudio({ notify, onPreviewPayload }) {
           density: settings.density,
           fontSizeScale: settings.fontSizeScale,
           mode: settings.mode,
+          colorMode: settings.colorMode || 'color',
           seed: useSeed
         },
         (pct, label) => {
@@ -556,6 +599,7 @@ function CreatorStudio({ notify, onPreviewPayload }) {
   const handleSettingChange = (key, value) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
     if (key === 'hoverEnabled') rendererRef.current?.setHoverEnabled(value);
+    if (key === 'colorMode') rendererRef.current?.setColorMode(value);
   };
 
   const readyLangCount = LANGUAGES.filter((l) => l.code === sourceLang || Boolean(translations[l.code])).length;
@@ -610,8 +654,8 @@ function CreatorStudio({ notify, onPreviewPayload }) {
           }
           setView('explore');
           dismissedHintRef.current = false;
-          setHintText('Zoom out to see the bigger picture.');
-          await generatePortraitFlow({ viewMode: 'closeup' });
+          setHintText('Zoom in to explore the words up close.');
+          await generatePortraitFlow({ viewMode: 'fullface' });
           setHintVisible(true);
         }}
       />
@@ -642,6 +686,8 @@ function CreatorStudio({ notify, onPreviewPayload }) {
         <span className="hint-banner__pulse" aria-hidden="true" />
         <span>{hintText}</span>
       </div>
+
+      <HoverLens ref={hoverLensRef} />
 
       <CameraDock
         zoomPercent={zoomPercent}
@@ -686,6 +732,20 @@ function CreatorStudio({ notify, onPreviewPayload }) {
             if (checked) set.add(code); else set.delete(code);
             return Array.from(set);
           });
+        }}
+        onSetLanguageCount={(count) => {
+          const target = Math.max(1, Math.min(LANGUAGES.length, Math.round(count || 1)));
+          const ordered = [sourceLang, ...ALL_LANGUAGE_CODES.filter((c) => c !== sourceLang)];
+          setEnabledLanguages(ordered.slice(0, target));
+        }}
+        onSetLanguagePreset={(preset) => {
+          if (preset === 'core') {
+            setEnabledLanguages(Array.from(new Set([sourceLang, ...PRIORITY_LANGUAGE_CODES])));
+          } else if (preset === 'all') {
+            setEnabledLanguages(Array.from(new Set([sourceLang, ...ALL_LANGUAGE_CODES])));
+          } else if (preset === 'clear') {
+            setEnabledLanguages([sourceLang]);
+          }
         }}
         onEditTranslation={(code, raw) => {
           if (code === sourceLang) {
@@ -740,8 +800,8 @@ function CreatorStudio({ notify, onPreviewPayload }) {
           }
           setView('explore');
           dismissedHintRef.current = false;
-          setHintText('Zoom out to see the bigger picture.');
-          await generatePortraitFlow({ viewMode: 'closeup', overrideCrop: confirmedCrop });
+          setHintText('Zoom in to explore the words up close.');
+          await generatePortraitFlow({ viewMode: 'fullface', overrideCrop: confirmedCrop });
           setHintVisible(true);
         }}
       />

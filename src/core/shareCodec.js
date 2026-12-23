@@ -7,7 +7,7 @@
  *   2. Portable self-contained link (`/#view=<payload>`) compressed with `deflate-raw`
  *      that works on any static host with zero backend.
  */
-import { downsampleLuminanceGrid } from './imageProcessor.js';
+import { downsampleLuminanceGrid, downsampleColorGrid } from './imageProcessor.js';
 
 const HISTORY_KEY = 'tp_sent_portraits_v1';
 
@@ -87,18 +87,33 @@ function quantizeGrid(bytes, levels = 64) {
 }
 
 export async function buildSharePayload({ analysis, phrase, sourceLang, translations, enabledLanguages, settings, meta }) {
-  const maxSide = 88;
-  const { w, h, bytes } = downsampleLuminanceGrid(analysis, maxSide);
-  const quantized = quantizeGrid(bytes, 64);
-  const delta = deltaEncode(quantized);
-  const compressed = await deflateBytes(delta);
+  const wantColor = (settings?.colorMode || 'color') !== 'mono' && Boolean(analysis?.rgb && analysis?.sampleColor);
+  let grid;
+  if (wantColor) {
+    const { w, h, bytes } = downsampleColorGrid(analysis, 80);
+    // Gentle 32-level quantization keeps rich color while compressing planar RGB ~55% smaller
+    const quantized = quantizeGrid(bytes, 32);
+    const delta = deltaEncode(quantized);
+    const compressed = await deflateBytes(delta);
+    grid = compressed
+      ? { w, h, enc: 'deflate-delta-rgb', data: bytesToBase64Url(compressed) }
+      : { w, h, enc: 'raw-rgb', data: bytesToBase64Url(bytes) };
+  } else {
+    const { w, h, bytes } = downsampleLuminanceGrid(analysis, 88);
+    const quantized = quantizeGrid(bytes, 64);
+    const delta = deltaEncode(quantized);
+    const compressed = await deflateBytes(delta);
+    grid = compressed
+      ? { w, h, enc: 'deflate-delta', data: bytesToBase64Url(compressed) }
+      : { w, h, enc: 'raw', data: bytesToBase64Url(bytes) };
+  }
 
-  const grid = compressed
-    ? { w, h, enc: 'deflate-delta', data: bytesToBase64Url(compressed) }
-    : { w, h, enc: 'raw', data: bytesToBase64Url(bytes) };
-
+  const allowedSet = Array.isArray(enabledLanguages) && enabledLanguages.length > 0
+    ? new Set(enabledLanguages)
+    : null;
   const cleanTranslations = {};
   for (const [k, v] of Object.entries(translations || {})) {
+    if (allowedSet && k !== sourceLang && !allowedSet.has(k)) continue;
     if (typeof v === 'string' && v.trim()) cleanTranslations[k] = v.trim();
   }
 
@@ -116,11 +131,12 @@ export async function buildSharePayload({ analysis, phrase, sourceLang, translat
     },
     settings: {
       mode: settings.mode || 'chiaroscuro',
-      targetPhrases: Math.max(5000, Math.min(12000, Math.round(settings.targetPhrases || 6500))),
-      density: Number(settings.density) || 1.0,
+      colorMode: wantColor ? 'color' : 'mono',
+      targetPhrases: Math.max(5000, Math.min(26000, Math.round(settings.targetPhrases || 11000))),
+      density: Number(settings.density) || 1.25,
       fontSizeScale: Number(settings.fontSizeScale) || 1.0,
       multilingual: settings.multilingual !== false,
-      originalShare: Number(settings.originalShare) || 0.25,
+      originalShare: settings.originalShare ?? 0.12,
       seed: Number(settings.seed) || 2026
     },
     grid
@@ -129,7 +145,7 @@ export async function buildSharePayload({ analysis, phrase, sourceLang, translat
 
 export async function decodeGridBytes(grid) {
   const raw = base64UrlToBytes(grid.data);
-  if (grid.enc === 'deflate-delta') {
+  if (grid.enc === 'deflate-delta' || grid.enc === 'deflate-delta-rgb') {
     const delta = await inflateBytes(raw);
     return deltaDecode(delta);
   }

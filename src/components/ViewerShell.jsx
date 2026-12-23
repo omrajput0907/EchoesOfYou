@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { buildPhraseEntry, LANGUAGE_MAP, slugify } from '../core/phrases.js';
-import { analysisFromLuminanceGrid } from '../core/imageProcessor.js';
+import { analysisFromLuminanceGrid, analysisFromColorGrid } from '../core/imageProcessor.js';
 import { generatePortrait, exportPortraitPNG } from '../core/typographyEngine.js';
 import { PortraitCanvasRenderer } from '../core/canvasRenderer.js';
 import { CameraDock } from './CameraDock.jsx';
 import { GenerationOverlay } from './GenerationOverlay.jsx';
+import { HoverLens, updateHoverLensNode, buildHoverLensInfo } from './HoverLens.jsx';
 
 /**
  * Locked View-Only Recipient Experience.
@@ -26,11 +27,13 @@ export function ViewerShell({
   const [portrait, setPortrait] = useState(null);
   const [revealed, setRevealed] = useState(false);
   const [zoomPercent, setZoomPercent] = useState(100);
-  const [hintText, setHintText] = useState('Zoom out to see the bigger picture.');
+  const [hintText, setHintText] = useState('Zoom in to explore the words up close.');
   const [hintVisible, setHintVisible] = useState(false);
   const [building, setBuilding] = useState(false);
   const [buildProgress, setBuildProgress] = useState({ pct: 0, label: 'Loading portrait…', sub: '' });
   const dismissedHintRef = useRef(false);
+  const hoverLensRef = useRef(null);
+  const hoverInfoRef = useRef(null);
 
   const meta = payload?.meta || {};
   const allowDownload = Boolean(meta.allowDownload);
@@ -40,27 +43,36 @@ export function ViewerShell({
     const renderer = new PortraitCanvasRenderer(canvasRef.current, {
       onCameraChange: (cam) => {
         setZoomPercent(Math.round(cam.zoomRatio * 100));
-        if (!dismissedHintRef.current && cam.zoomRatio < 1.38) {
+        if (!dismissedHintRef.current && cam.zoomRatio > 1.45) {
           dismissedHintRef.current = true;
           setHintVisible(false);
         }
       },
-      onHoverWord: (wd) => {
+      onHoverWord: (wd, sx, sy) => {
         if (!wd || !rendererRef.current?.portrait) {
-          if (!dismissedHintRef.current && (rendererRef.current?.getZoomRatio() || 1) > 1.55) {
-            setHintText('Zoom out to see the bigger picture.');
+          hoverInfoRef.current = null;
+          updateHoverLensNode(hoverLensRef.current, null, 0, 0);
+          if (!dismissedHintRef.current && (rendererRef.current?.getZoomRatio() || 1) < 1.35) {
+            setHintText('Zoom in to explore the words up close.');
             setHintVisible(true);
           } else {
             setHintVisible(false);
           }
           return;
         }
+        const info = buildHoverLensInfo(wd, rendererRef.current.portrait, LANGUAGE_MAP);
+        hoverInfoRef.current = info;
+        updateHoverLensNode(hoverLensRef.current, info, sx, sy);
         const metaEntry = rendererRef.current.portrait.phraseTextsById[wd.phraseId];
         const lang = LANGUAGE_MAP[wd.lang];
         if (metaEntry && lang) {
           setHintText(`${lang.name}: ${metaEntry.text}`);
           setHintVisible(true);
         }
+      },
+      onHoverMove: (sx, sy) => {
+        if (!hoverInfoRef.current) return;
+        updateHoverLensNode(hoverLensRef.current, hoverInfoRef.current, sx, sy);
       }
     });
     rendererRef.current = renderer;
@@ -81,7 +93,10 @@ export function ViewerShell({
         if (document.fonts && document.fonts.ready) {
           await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
         }
-        const analysis = analysisFromLuminanceGrid(payload.grid.w, payload.grid.h, gridBytes);
+        const isRgb = gridBytes.length === payload.grid.w * payload.grid.h * 3;
+        const analysis = isRgb
+          ? analysisFromColorGrid(payload.grid.w, payload.grid.h, gridBytes)
+          : analysisFromLuminanceGrid(payload.grid.w, payload.grid.h, gridBytes);
         const entries = [];
         const src = payload.sourceLang || 'en';
         const orig = buildPhraseEntry(src, payload.phrase, true);
@@ -104,11 +119,12 @@ export function ViewerShell({
           analysis,
           {
             phraseEntries: entries,
-            originalShare: payload.settings?.multilingual === false ? 1.0 : (payload.settings?.originalShare ?? 0.25),
-            targetPhrases: payload.settings?.targetPhrases || 6500,
-            density: payload.settings?.density || 1.0,
+            originalShare: payload.settings?.multilingual === false ? 1.0 : (payload.settings?.originalShare ?? 0.12),
+            targetPhrases: payload.settings?.targetPhrases || 11000,
+            density: payload.settings?.density || 1.25,
             fontSizeScale: payload.settings?.fontSizeScale || 1.0,
             mode: payload.settings?.mode || 'chiaroscuro',
+            colorMode: isRgb && payload.settings?.colorMode !== 'mono' ? 'color' : 'mono',
             seed: payload.settings?.seed || 2026
           },
           (pct, text) => {
@@ -146,9 +162,9 @@ export function ViewerShell({
   const handleReveal = () => {
     setRevealed(true);
     dismissedHintRef.current = false;
-    setHintText('Zoom out to see the bigger picture.');
+    setHintText('Zoom in to explore the words up close.');
     setHintVisible(true);
-    rendererRef.current?.zoomToCloseUp(false);
+    rendererRef.current?.zoomToFullFace(false);
   };
 
   const handleDownload = async () => {
@@ -234,7 +250,7 @@ export function ViewerShell({
               </button>
             </div>
             <p className="landing-footnote landing-stagger">
-              View &amp; hover only &middot; Hover words to illuminate &middot; Zoom out to see the face
+              View &amp; hover only &middot; Hover words to illuminate &middot; Zoom in to explore every word
             </p>
           </div>
         </section>
@@ -283,6 +299,8 @@ export function ViewerShell({
         <span className="hint-banner__pulse" aria-hidden="true" />
         <span>{hintText}</span>
       </div>
+
+      <HoverLens ref={hoverLensRef} />
 
       <CameraDock
         zoomPercent={zoomPercent}

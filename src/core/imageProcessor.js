@@ -1,7 +1,7 @@
 /**
- * Image validation, cropping, grayscale luminance conversion,
- * unsharp mask, Sobel edge extraction, vignette mapping, and
- * privacy-safe luminance-grid reconstruction for shared view-only links.
+ * Image validation, cropping, clean photographic luminance conversion,
+ * balanced unsharp mask, Sobel edge extraction, gentle vignette mapping,
+ * pixel-accurate mask canvas builder, and privacy-safe luminance-grid reconstruction.
  */
 
 const ALLOWED_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp']);
@@ -118,7 +118,7 @@ function computeSobel(lum, width, height) {
       const br = lum[row + width + x + 1];
       const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
       const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-      edges[row + x] = clamp(Math.sqrt(gx * gx + gy * gy) * 2.4, 0, 1);
+      edges[row + x] = clamp(Math.sqrt(gx * gx + gy * gy) * 2.5, 0, 1);
     }
   }
   return edges;
@@ -178,8 +178,8 @@ export function renderCroppedSource(sourceEl, crop, maxAnalysisSide) {
 export function analyzeImage(sourceEl, crop, options = {}) {
   const opts = Object.assign({
     contrast: 1.18,
-    detail: 0.95,
-    vignette: 0.60,
+    detail: 1.05,
+    vignette: 0.22,
     mode: 'chiaroscuro',
     maxAnalysisSide: 480
   }, options);
@@ -208,38 +208,49 @@ export function analyzeImage(sourceEl, crop, options = {}) {
     hist[Math.min(255, Math.max(0, (l * 255) | 0))]++;
   }
 
+  // Clean percentile stretch (ignore extreme 1% black & 1% white outliers)
   let pLow = 0;
   let pHigh = 255;
   let acc = 0;
   for (let i = 0; i < 256; i++) {
     acc += hist[i];
-    if (acc >= total * 0.02) { pLow = i; break; }
+    if (acc >= total * 0.01) { pLow = i; break; }
   }
   acc = 0;
   for (let i = 255; i >= 0; i--) {
     acc += hist[i];
-    if (total - acc <= total * 0.985) { pHigh = i; break; }
+    if (total - acc <= total * 0.99) { pHigh = i; break; }
   }
 
   const lowF = pLow / 255;
-  const highF = Math.max(lowF + 0.12, pHigh / 255);
+  const highF = Math.max(lowF + 0.14, pHigh / 255);
   const normLum = new Float32Array(total);
+  let sumNorm = 0;
   for (let i = 0; i < total; i++) {
     const stretched = clamp((rawLum[i] - lowF) / (highF - lowF), 0, 1);
-    normLum[i] = stretched * 0.72 + rawLum[i] * 0.28;
+    const val = stretched * 0.80 + rawLum[i] * 0.20;
+    normLum[i] = val;
+    sumNorm += val;
   }
 
-  const fineRadius = Math.max(2, Math.round(Math.min(width, height) * 0.008));
-  const broadRadius = Math.max(6, Math.round(Math.min(width, height) * 0.036));
-  const blurFine = boxBlur(boxBlur(normLum, width, height, fineRadius), width, height, fineRadius);
-  const blurBroad = boxBlur(normLum, width, height, broadRadius);
+  // Balanced adaptive gamma: lifts dark portraits gently WITHOUT blowing out noise into static
+  const meanNorm = clamp(sumNorm / Math.max(1, total), 0.14, 0.82);
+  const adaptiveGamma = clamp(Math.log(0.46) / Math.log(meanNorm), 0.62, 0.92);
+
+  // Subtle multi-scale clarity decomposition for sharp eyes, lips, brows, nose, and hair contours
+  const fineRadius = Math.max(1, Math.round(Math.min(width, height) * 0.005));
+  const midRadius = Math.max(4, Math.round(Math.min(width, height) * 0.018));
+  const blurFine = boxBlur(normLum, width, height, fineRadius);
+  const blurMid = boxBlur(normLum, width, height, midRadius);
   const edges = computeSobel(blurFine, width, height);
 
   const finalLum = new Float32Array(total);
+  const colorRgb = new Uint8Array(total * 3);
   const detailGain = clamp(opts.detail, 0, 1.8);
   const contrast = clamp(opts.contrast, 0.7, 2.2);
   const vigAmount = clamp(opts.vignette, 0, 0.95);
   const isRelief = opts.mode === 'relief';
+  const satBoost = 1.24;
 
   for (let y = 0; y < height; y++) {
     const ny = (y / (height - 1)) * 2 - 1;
@@ -247,40 +258,135 @@ export function analyzeImage(sourceEl, crop, options = {}) {
     for (let x = 0; x < width; x++) {
       const nx = (x / (width - 1)) * 2 - 1;
       const i = row + x;
-      let l = normLum[i]
-        + (normLum[i] - blurFine[i]) * (detailGain * (isRelief ? 1.65 : 1.25))
-        + (normLum[i] - blurBroad[i]) * (detailGain * (isRelief ? 0.65 : 0.38));
 
-      l = Math.pow(clamp(l, 0, 1), isRelief ? 0.82 : 0.76);
-      l = clamp((l - 0.46) * contrast + 0.46, 0, 1);
+      // Clean unsharp masking without exaggerating background grain
+      let l = normLum[i]
+        + (normLum[i] - blurFine[i]) * (detailGain * (isRelief ? 1.35 : 0.95))
+        + (normLum[i] - blurMid[i]) * (detailGain * (isRelief ? 0.55 : 0.35));
+
+      // Gentle gamma keeps smooth gradients & rich shadow contrast
+      l = Math.pow(clamp(l, 0, 1), isRelief ? Math.min(0.84, adaptiveGamma + 0.06) : adaptiveGamma);
+
+      // Clean S-curve contrast centered at 0.48 so true blacks stay dark & highlights shine
+      l = clamp((l - 0.48) * contrast + 0.48, 0, 1);
 
       if (isRelief) {
-        l = Math.pow(clamp(l * 0.76 + edges[i] * 0.58, 0, 1), 1.02);
+        l = clamp(l * 0.78 + edges[i] * 0.42, 0, 1);
+      } else {
+        // Subtle contour accent along strong edges only (eyes, jaw, lips, brow)
+        l = clamp(l + Math.max(0, edges[i] - 0.14) * (0.14 * clamp(detailGain, 0.3, 1.5)), 0, 1);
       }
 
       if (vigAmount > 0.001) {
-        const ex = nx / 0.82;
-        const ey = (ny + 0.04) / 0.92;
+        const ex = nx / 0.94;
+        const ey = (ny + 0.02) / 1.04;
         const d = Math.sqrt(ex * ex + ey * ey);
-        l *= (1 - smoothstep(0.56, 1.18, d) * vigAmount * 0.98);
+        l *= (1 - smoothstep(0.68, 1.32, d) * vigAmount * 0.78);
       }
-      finalLum[i] = clamp(l, 0, 1);
+      const fl = clamp(l, 0, 1);
+      finalLum[i] = fl;
+
+      // Preserve true photograph hue with gentle vibrancy boost matched to final luminance
+      const p = i * 4;
+      const r0 = rgba[p] / 255;
+      const g0 = rgba[p + 1] / 255;
+      const b0 = rgba[p + 2] / 255;
+      const rl = Math.max(0.004, rawLum[i]);
+      const scale = Math.min(4.0, fl / rl);
+      let rr = r0 * scale;
+      let gg = g0 * scale;
+      let bb = b0 * scale;
+      const gray = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      rr = clamp(gray + (rr - gray) * satBoost, 0, 1);
+      gg = clamp(gray + (gg - gray) * satBoost, 0, 1);
+      bb = clamp(gray + (bb - gray) * satBoost, 0, 1);
+      const cp = i * 3;
+      colorRgb[cp] = (rr * 255 + 0.5) | 0;
+      colorRgb[cp + 1] = (gg * 255 + 0.5) | 0;
+      colorRgb[cp + 2] = (bb * 255 + 0.5) | 0;
     }
   }
 
   const densityMap = boxBlur(finalLum, width, height, Math.max(3, Math.round(Math.min(width, height) * 0.012)));
+
+  const sampleColor = (nx, ny) => {
+    const cx = clamp(nx, 0, 1) * (width - 1);
+    const cy = clamp(ny, 0, 1) * (height - 1);
+    const ix = Math.round(cx);
+    const iy = Math.round(cy);
+    const cp = (iy * width + ix) * 3;
+    return [colorRgb[cp], colorRgb[cp + 1], colorRgb[cp + 2]];
+  };
 
   return {
     width,
     height,
     aspect: width / height,
     luminance: finalLum,
+    rgb: colorRgb,
     densityLum: densityMap,
     edges,
     sample: (nx, ny) => sampleBilinear(finalLum, width, height, nx, ny),
+    sampleColor,
     sampleDensity: (nx, ny) => sampleBilinear(densityMap, width, height, nx, ny),
     sampleEdge: (nx, ny) => sampleBilinear(edges, width, height, nx, ny)
   };
+}
+
+/**
+ * Build an offscreen color or grayscale luminance mask canvas used with `multiply` compositing
+ * so every single pixel of every letter faithfully mirrors the photograph underneath.
+ */
+export function buildLuminanceMaskCanvas(analysis, lift = 0, mode = 'chiaroscuro', colorMode = 'color') {
+  const { width, height, luminance, rgb } = analysis;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(width, height);
+  const data = imgData.data;
+
+  const isInverted = mode === 'inverted';
+  const useColor = colorMode !== 'mono' && rgb && rgb.length === luminance.length * 3;
+  const floor = clamp(0.06 + lift * 0.56, 0.05, 0.78);
+  const gamma = isInverted ? 0.92 : (lift > 0.2 ? 0.80 : 0.92);
+
+  if (useColor) {
+    for (let i = 0; i < luminance.length; i++) {
+      const cp = i * 3;
+      let r = rgb[cp] / 255;
+      let g = rgb[cp + 1] / 255;
+      let b = rgb[cp + 2] / 255;
+      if (isInverted) {
+        r = 1 - r;
+        g = 1 - g;
+        b = 1 - b;
+      }
+      r = clamp(floor + Math.pow(clamp(r, 0, 1), gamma) * (1 - floor), 0, 1);
+      g = clamp(floor + Math.pow(clamp(g, 0, 1), gamma) * (1 - floor), 0, 1);
+      b = clamp(floor + Math.pow(clamp(b, 0, 1), gamma) * (1 - floor), 0, 1);
+      const p = i * 4;
+      data[p] = (r * 255 + 0.5) | 0;
+      data[p + 1] = (g * 255 + 0.5) | 0;
+      data[p + 2] = (b * 255 + 0.5) | 0;
+      data[p + 3] = 255;
+    }
+  } else {
+    for (let i = 0; i < luminance.length; i++) {
+      let v = isInverted ? (1 - luminance[i]) : luminance[i];
+      v = Math.pow(clamp(v, 0, 1), gamma);
+      const out = clamp(floor + v * (1 - floor), 0, 1);
+      const byte = (out * 255 + 0.5) | 0;
+      const p = i * 4;
+      data[p] = byte;
+      data[p + 1] = byte;
+      data[p + 2] = byte;
+      data[p + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
 }
 
 /**
@@ -305,12 +411,104 @@ export function downsampleLuminanceGrid(analysis, maxSide = 96) {
 }
 
 /**
+ * Downsample a processed analysis map into a compact planar RGB Uint8Array (R plane, G plane, B plane)
+ * for vibrant yet privacy-safe share links (low-res map only — NEVER the original full photograph).
+ */
+export function downsampleColorGrid(analysis, maxSide = 84) {
+  const aspect = analysis.aspect || 0.8;
+  const w = aspect >= 1 ? maxSide : Math.max(24, Math.round(maxSide * aspect));
+  const h = aspect >= 1 ? Math.max(24, Math.round(maxSide / aspect)) : maxSide;
+  const total = w * h;
+  const bytes = new Uint8Array(total * 3);
+
+  for (let y = 0; y < h; y++) {
+    const ny = y / Math.max(1, h - 1);
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const nx = x / Math.max(1, w - 1);
+      const col = analysis.sampleColor(nx, ny);
+      const idx = row + x;
+      bytes[idx] = col[0];
+      bytes[total + idx] = col[1];
+      bytes[total * 2 + idx] = col[2];
+    }
+  }
+  return { w, h, bytes };
+}
+
+/**
+ * Reconstruct a full colorful analysis object from a shared planar RGB grid
+ * so recipients see the exact vibrant colorful typographic portrait.
+ */
+export function analysisFromColorGrid(w, h, planarRgbBytes) {
+  const aspect = w / h;
+  const targetMax = Math.max(w, h, 300);
+  const outW = aspect >= 1 ? targetMax : Math.round(targetMax * aspect);
+  const outH = aspect >= 1 ? Math.round(targetMax / aspect) : targetMax;
+  const srcTotal = w * h;
+
+  const srcR = new Float32Array(srcTotal);
+  const srcG = new Float32Array(srcTotal);
+  const srcB = new Float32Array(srcTotal);
+  for (let i = 0; i < srcTotal; i++) {
+    srcR[i] = planarRgbBytes[i] / 255;
+    srcG[i] = planarRgbBytes[srcTotal + i] / 255;
+    srcB[i] = planarRgbBytes[srcTotal * 2 + i] / 255;
+  }
+
+  const outTotal = outW * outH;
+  const finalLum = new Float32Array(outTotal);
+  const colorRgb = new Uint8Array(outTotal * 3);
+
+  for (let y = 0; y < outH; y++) {
+    const ny = y / Math.max(1, outH - 1);
+    const row = y * outW;
+    for (let x = 0; x < outW; x++) {
+      const nx = x / Math.max(1, outW - 1);
+      const r = sampleBilinear(srcR, w, h, nx, ny);
+      const g = sampleBilinear(srcG, w, h, nx, ny);
+      const b = sampleBilinear(srcB, w, h, nx, ny);
+      const idx = row + x;
+      const cp = idx * 3;
+      colorRgb[cp] = (clamp(r, 0, 1) * 255 + 0.5) | 0;
+      colorRgb[cp + 1] = (clamp(g, 0, 1) * 255 + 0.5) | 0;
+      colorRgb[cp + 2] = (clamp(b, 0, 1) * 255 + 0.5) | 0;
+      finalLum[idx] = clamp(0.2126 * r + 0.7152 * g + 0.0722 * b, 0, 1);
+    }
+  }
+
+  const edges = computeSobel(finalLum, outW, outH);
+  const densityMap = boxBlur(finalLum, outW, outH, Math.max(2, Math.round(Math.min(outW, outH) * 0.012)));
+
+  const sampleColor = (nx, ny) => {
+    const ix = Math.round(clamp(nx, 0, 1) * (outW - 1));
+    const iy = Math.round(clamp(ny, 0, 1) * (outH - 1));
+    const cp = (iy * outW + ix) * 3;
+    return [colorRgb[cp], colorRgb[cp + 1], colorRgb[cp + 2]];
+  };
+
+  return {
+    width: outW,
+    height: outH,
+    aspect,
+    luminance: finalLum,
+    rgb: colorRgb,
+    densityLum: densityMap,
+    edges,
+    sample: (nx, ny) => sampleBilinear(finalLum, outW, outH, nx, ny),
+    sampleColor,
+    sampleDensity: (nx, ny) => sampleBilinear(densityMap, outW, outH, nx, ny),
+    sampleEdge: (nx, ny) => sampleBilinear(edges, outW, outH, nx, ny)
+  };
+}
+
+/**
  * Reconstruct a full analysis object from a shared luminance grid so the recipient
  * generates the exact same interactive typographic portrait without ever receiving a photo.
  */
 export function analysisFromLuminanceGrid(w, h, bytes) {
   const aspect = w / h;
-  const targetMax = Math.max(w, h, 240);
+  const targetMax = Math.max(w, h, 260);
   const outW = aspect >= 1 ? targetMax : Math.round(targetMax * aspect);
   const outH = aspect >= 1 ? Math.round(targetMax / aspect) : targetMax;
 

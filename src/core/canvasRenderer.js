@@ -3,7 +3,8 @@
  * Supports overview tile caching, live vector zoom-in, dirty-tile hover glow & repulsion,
  * cursor-anchored wheel/pinch zoom, pan inertia, and demand-driven requestAnimationFrame.
  */
-import { drawWord, TILE_SIZE } from './typographyEngine.js';
+import { drawWord, drawWordSolid, drawWordHover, TILE_SIZE } from './typographyEngine.js';
+import { buildLuminanceMaskCanvas } from './imageProcessor.js';
 
 function clamp(v, min, max) {
   return v < min ? min : (v > max ? max : v);
@@ -18,6 +19,7 @@ export class PortraitCanvasRenderer {
     this.portrait = null;
     this.tileCanvases = [];
     this.tileBakedLift = -1;
+    this.maskCanvases = new Map();
 
     this.viewW = 1;
     this.viewH = 1;
@@ -124,12 +126,13 @@ export class PortraitCanvasRenderer {
     this.maxScale = Math.max(this.closeUpScale * 2.8, 48 / Math.max(4, this.portrait.baseFontSize));
   }
 
-  setPortrait(portrait, viewMode = 'closeup') {
+  setPortrait(portrait, viewMode = 'fullface') {
     this.portrait = portrait;
     this.wordStates.clear();
     this.hoveredWordId = -1;
     this.tileCanvases = new Array(portrait.tileCols * portrait.tileRows).fill(null);
     this.tileBakedLift = -1;
+    this.maskCanvases.clear();
 
     this._updateCanvasSize();
     this._recomputeScaleBounds();
@@ -159,6 +162,7 @@ export class PortraitCanvasRenderer {
   clearPortrait() {
     this.portrait = null;
     this.tileCanvases = [];
+    this.maskCanvases.clear();
     this.wordStates.clear();
     this.requestRender();
   }
@@ -172,6 +176,30 @@ export class PortraitCanvasRenderer {
       }
       this.requestRender();
     }
+  }
+
+  setColorMode(colorMode) {
+    if (!this.portrait) return;
+    const next = colorMode === 'mono' ? 'mono' : 'color';
+    if (this.portrait.colorMode === next) return;
+    this.portrait.colorMode = next;
+    // Update per-word RGB colors so close-up vector view & hover glow stay in sync instantly
+    const { words, analysis, worldW, worldH, mode } = this.portrait;
+    if (analysis && analysis.sampleColor) {
+      for (let i = 0; i < words.length; i++) {
+        const wd = words[i];
+        if (next === 'mono') {
+          wd.r = 245; wd.g = 243; wd.b = 239;
+        } else {
+          const col = analysis.sampleColor(clamp(wd.cx / worldW, 0, 1), clamp(wd.cy / worldH, 0, 1));
+          wd.r = mode === 'inverted' ? 255 - col[0] : col[0];
+          wd.g = mode === 'inverted' ? 255 - col[1] : col[1];
+          wd.b = mode === 'inverted' ? 255 - col[2] : col[2];
+        }
+      }
+    }
+    this.tileCanvases.fill(null);
+    this.requestRender();
   }
 
   zoomToFullFace(instant = false) {
@@ -373,9 +401,9 @@ export class PortraitCanvasRenderer {
 
   _computeReadabilityLift() {
     const ratio = this.getZoomRatio();
-    if (ratio <= 1.65) return 0;
-    const t = clamp((ratio - 1.65) / 3.8, 0, 1);
-    return t * t * (3 - 2 * t) * 0.88;
+    if (ratio <= 1.8) return 0;
+    const t = clamp((ratio - 1.8) / 3.6, 0, 1);
+    return t * t * (3 - 2 * t) * 0.82;
   }
 
   _updateHoverTargets() {
@@ -383,7 +411,7 @@ export class PortraitCanvasRenderer {
       st.tx = 0; st.ty = 0; st.tGlow = 0;
     }
 
-    if (!this.hoverEnabled || !this.pointerActive || this.isDragging || !this.portrait) {
+    if (!this.hoverEnabled || !this.pointerActive || this.isDragging || this.activePointers.size >= 2 || Math.abs(this.targetScale - this.scale) > 0.015 || !this.portrait) {
       if (this.hoveredWordId !== -1) {
         this.hoveredWordId = -1;
         if (this.callbacks.onHoverWord) this.callbacks.onHoverWord(null);
@@ -401,9 +429,9 @@ export class PortraitCanvasRenderer {
       return;
     }
 
-    const radiusWorld = clamp(92 / this.scale, 46, 210);
+    const radiusWorld = clamp(62 / this.scale, 30, 105);
     const radiusSq = radiusWorld * radiusWorld;
-    const maxPush = clamp(12 / this.scale, 4, 24);
+    const maxLift = clamp(4 / this.scale, 1.5, 6);
 
     const minC = clamp(Math.floor((wp.x - radiusWorld) / TILE_SIZE), 0, tileCols - 1);
     const maxC = clamp(Math.floor((wp.x + radiusWorld) / TILE_SIZE), 0, tileCols - 1);
@@ -442,10 +470,10 @@ export class PortraitCanvasRenderer {
               st = { ox: 0, oy: 0, tx: 0, ty: 0, glow: 0, tGlow: 0 };
               this.wordStates.set(wid, st);
             }
-            const push = smooth * maxPush;
+            const push = smooth * maxLift;
             st.tx = (dx / dist) * push;
             st.ty = (dy / dist) * push;
-            st.tGlow = Math.max(st.tGlow, smooth * 0.78);
+            st.tGlow = Math.max(st.tGlow, smooth * 0.72);
           }
         }
       }
@@ -465,8 +493,10 @@ export class PortraitCanvasRenderer {
     if (bestWordId !== this.hoveredWordId) {
       this.hoveredWordId = bestWordId;
       if (this.callbacks.onHoverWord) {
-        this.callbacks.onHoverWord(bestWordId !== -1 ? words[bestWordId] : null);
+        this.callbacks.onHoverWord(bestWordId !== -1 ? words[bestWordId] : null, this.pointerScreenX, this.pointerScreenY);
       }
+    } else if (bestWordId !== -1 && this.callbacks.onHoverMove) {
+      this.callbacks.onHoverMove(this.pointerScreenX, this.pointerScreenY);
     }
   }
 
@@ -487,6 +517,64 @@ export class PortraitCanvasRenderer {
     return animating;
   }
 
+  _getMaskCanvas(liftBucket) {
+    if (!this.portrait || !this.portrait.analysis) return null;
+    const cMode = this.portrait.colorMode || 'color';
+    const key = `${cMode}:${this.portrait.mode}:${liftBucket.toFixed(2)}`;
+    let mc = this.maskCanvases.get(key);
+    if (!mc) {
+      mc = buildLuminanceMaskCanvas(this.portrait.analysis, liftBucket, this.portrait.mode, cMode);
+      this.maskCanvases.set(key, mc);
+    }
+    return mc;
+  }
+
+  _drawTileMasked(tctx, col, row, x0, y0, tw, th, liftBucket, list, words, worldW, worldH, skipGlowList) {
+    const maskCanvas = this._getMaskCanvas(liftBucket);
+    tctx.globalCompositeOperation = 'source-over';
+    tctx.fillStyle = '#000000';
+    tctx.fillRect(0, 0, tw, th);
+    tctx.textBaseline = 'alphabetic';
+    tctx.textAlign = 'left';
+
+    if (maskCanvas) {
+      tctx.fillStyle = '#f5f3ef';
+      for (let i = 0; i < list.length; i++) {
+        const wid = list[i];
+        const wd = words[wid];
+        const st = skipGlowList ? this.wordStates.get(wid) : null;
+        if (st && st.glow > 0.14 && skipGlowList.length < 18) {
+          skipGlowList.push({ wd, st });
+        } else {
+          drawWordSolid(tctx, wd, (st ? st.ox : 0) - x0, (st ? st.oy : 0) - y0, 1);
+        }
+      }
+      // Multiply exact high-res photograph luminance over every single letter pixel!
+      tctx.globalCompositeOperation = 'multiply';
+      const mw = maskCanvas.width;
+      const mh = maskCanvas.height;
+      const sx = (x0 / worldW) * mw;
+      const sy = (y0 / worldH) * mh;
+      const sw = (tw / worldW) * mw;
+      const sh = (th / worldH) * mh;
+      tctx.imageSmoothingEnabled = true;
+      tctx.imageSmoothingQuality = 'high';
+      tctx.drawImage(maskCanvas, sx, sy, sw, sh, 0, 0, tw, th);
+      tctx.globalCompositeOperation = 'source-over';
+    } else {
+      for (let i = 0; i < list.length; i++) {
+        const wid = list[i];
+        const wd = words[wid];
+        const st = skipGlowList ? this.wordStates.get(wid) : null;
+        if (st && st.glow > 0.14 && skipGlowList.length < 18) {
+          skipGlowList.push({ wd, st });
+        } else {
+          drawWord(tctx, wd, (st ? st.ox : 0) - x0, (st ? st.oy : 0) - y0, liftBucket, 0, 1);
+        }
+      }
+    }
+  }
+
   _getTileCanvas(col, row, liftBucket) {
     const { tileCols, tiles, words, worldW, worldH } = this.portrait;
     const idx = row * tileCols + col;
@@ -502,13 +590,7 @@ export class PortraitCanvasRenderer {
     tc.width = tw;
     tc.height = th;
     const tctx = tc.getContext('2d', { alpha: false });
-    tctx.fillStyle = '#030303';
-    tctx.fillRect(0, 0, tw, th);
-    tctx.textBaseline = 'alphabetic';
-    tctx.textAlign = 'left';
-
-    const list = tiles[idx];
-    for (let i = 0; i < list.length; i++) drawWord(tctx, words[list[i]], -x0, -y0, liftBucket, 0, 1);
+    this._drawTileMasked(tctx, col, row, x0, y0, tw, th, liftBucket, tiles[idx], words, worldW, worldH, null);
 
     this.tileCanvases[idx] = tc;
     return tc;
@@ -583,7 +665,9 @@ export class PortraitCanvasRenderer {
     const glowList = this._glowList;
     glowList.length = 0;
 
-    if (s * this.dpr > 1.18) {
+    // Keep cached tiles active up to a higher scale threshold and bucket lift coarsely (0, 0.4, 0.8)
+    // so smooth zooming never destroys & re-bakes every tile 10× per gesture!
+    if (s * this.dpr > 1.85) {
       const visited = this._seenWords;
       visited.clear();
       ctx.textBaseline = 'alphabetic';
@@ -599,80 +683,49 @@ export class PortraitCanvasRenderer {
             const wd = words[wid];
             if (wd.x + wd.w < visLeft - 40 || wd.x > visRight + 40 || wd.y < visTop - 40 || wd.y - wd.fs > visBottom + 40) continue;
             const st = this.wordStates.get(wid);
-            if (st && st.glow > 0.08) glowList.push({ wd, st });
+            if (st && st.glow > 0.14 && glowList.length < 18) glowList.push({ wd, st });
             else drawWord(ctx, wd, st ? st.ox : 0, st ? st.oy : 0, lift, 0, 1);
           }
         }
       }
       for (let i = 0; i < glowList.length; i++) {
         const item = glowList[i];
-        drawWord(ctx, item.wd, item.st.ox, item.st.oy, lift, item.st.glow, 1);
+        drawWordHover(ctx, item.wd, item.st.ox, item.st.oy, lift, item.st.glow);
       }
     } else {
-      const liftBucket = Math.round(lift * 10) / 10;
+      const liftBucket = lift < 0.2 ? 0 : (lift < 0.6 ? 0.4 : 0.8);
       if (Math.abs(liftBucket - this.tileBakedLift) > 0.001) {
         this.tileCanvases.fill(null);
         this.tileBakedLift = liftBucket;
       }
 
-      const dirty = this._dirtyTiles;
-      dirty.clear();
-      if (this.wordStates.size > 0) {
-        for (const wid of this.wordStates.keys()) {
-          const wd = words[wid];
-          const pad = Math.max(44, Math.round(wd.fs * 2.2) + 26);
-          const c0 = clamp(Math.floor((wd.x - pad) / TILE_SIZE), 0, tileCols - 1);
-          const c1 = clamp(Math.floor((wd.x + wd.w + pad) / TILE_SIZE), 0, tileCols - 1);
-          const r0 = clamp(Math.floor((wd.y - wd.fs - pad) / TILE_SIZE), 0, tileRows - 1);
-          const r1 = clamp(Math.floor((wd.y + pad) / TILE_SIZE), 0, tileRows - 1);
-          for (let rr = r0; rr <= r1; rr++) for (let cc = c0; cc <= c1; cc++) dirty.add(rr * tileCols + cc);
-        }
-      }
-
+      // GPU-only fast path: NEVER re-bake 400×400 cached tiles during hover!
       for (let r = minR; r <= maxR; r++) {
         for (let c = minC; c <= maxC; c++) {
-          const idx = r * tileCols + c;
-          if (!dirty.has(idx)) {
-            const tile = this._getTileCanvas(c, r, liftBucket);
-            ctx.drawImage(tile, c * TILE_SIZE * s, r * TILE_SIZE * s, Math.min(TILE_SIZE, worldW - c * TILE_SIZE) * s, Math.min(TILE_SIZE, worldH - r * TILE_SIZE) * s);
-          }
+          const tile = this._getTileCanvas(c, r, liftBucket);
+          ctx.drawImage(
+            tile,
+            c * TILE_SIZE * s,
+            r * TILE_SIZE * s,
+            Math.min(TILE_SIZE, worldW - c * TILE_SIZE) * s,
+            Math.min(TILE_SIZE, worldH - r * TILE_SIZE) * s
+          );
         }
       }
 
-      if (dirty.size > 0) {
+      // Lightweight butter-smooth hover glow overlay (only active words, zero tile re-bake, zero shadowBlur!)
+      if (this.wordStates.size > 0) {
         ctx.save();
         ctx.scale(s, s);
         ctx.textBaseline = 'alphabetic';
         ctx.textAlign = 'left';
-        for (const idx of dirty) {
-          const r = Math.floor(idx / tileCols);
-          const c = idx % tileCols;
-          if (r < minR || r > maxR || c < minC || c > maxC) continue;
-          const x0 = c * TILE_SIZE;
-          const y0 = r * TILE_SIZE;
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(x0, y0, Math.min(TILE_SIZE, worldW - x0), Math.min(TILE_SIZE, worldH - y0));
-          ctx.clip();
-          ctx.fillStyle = '#030303';
-          ctx.fillRect(x0, y0, Math.min(TILE_SIZE, worldW - x0), Math.min(TILE_SIZE, worldH - y0));
-          const list = tiles[idx];
-          for (let i = 0; i < list.length; i++) {
-            const wid = list[i];
-            const wd = words[wid];
-            const st = this.wordStates.get(wid);
-            if (st && st.glow > 0.08) glowList.push({ wd, st });
-            else drawWord(ctx, wd, st ? st.ox : 0, st ? st.oy : 0, liftBucket, 0, 1);
-          }
-          ctx.restore();
-        }
-        const seenGlow = this._seenWords;
-        seenGlow.clear();
-        for (let i = 0; i < glowList.length; i++) {
-          const item = glowList[i];
-          if (seenGlow.has(item.wd.id)) continue;
-          seenGlow.add(item.wd.id);
-          drawWord(ctx, item.wd, item.st.ox, item.st.oy, liftBucket, item.st.glow, 1);
+        let drawn = 0;
+        for (const [wid, st] of this.wordStates) {
+          if (st.glow <= 0.14) continue;
+          const wd = words[wid];
+          if (wd.x + wd.w < visLeft - 20 || wd.x > visRight + 20 || wd.y < visTop - 20 || wd.y - wd.fs > visBottom + 20) continue;
+          drawWordHover(ctx, wd, st.ox, st.oy, liftBucket, st.glow);
+          if (++drawn >= 12) break;
         }
         ctx.restore();
       }

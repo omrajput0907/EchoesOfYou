@@ -10,7 +10,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const ID_REGEX = /^[A-Za-z0-9_-]{6,24}$/;
-const MAX_BODY_BYTES = 180 * 1024; // 180 KB hard ceiling for share payloads
+const MAX_BODY_BYTES = 320 * 1024; // 320 KB ceiling for compact color/luminance + 127-lang payloads
+const LANG_CODE_REGEX = /^[a-z]{2,3}(-[A-Za-z]{2})?$/;
+const ALLOWED_ENCODINGS = new Set(['raw', 'deflate-delta', 'raw-rgb', 'deflate-delta-rgb']);
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
@@ -31,7 +33,7 @@ function validatePayload(data) {
   if (!Number.isInteger(w) || !Number.isInteger(h) || w < 16 || h < 16 || w > 180 || h > 180) {
     return 'Invalid intensity map dimensions.';
   }
-  if (typeof data.grid.data !== 'string' || data.grid.data.length === 0 || data.grid.data.length > 140000) {
+  if (typeof data.grid.data !== 'string' || data.grid.data.length === 0 || data.grid.data.length > 260000) {
     return 'Invalid intensity map data.';
   }
   return null;
@@ -42,21 +44,21 @@ function sanitizeShareRecord(raw) {
   const translations = {};
   if (raw.translations && typeof raw.translations === 'object') {
     for (const [k, v] of Object.entries(raw.translations)) {
-      if (/^[a-z]{2}$/.test(k) && typeof v === 'string') {
+      if (LANG_CODE_REGEX.test(k) && typeof v === 'string') {
         const cleaned = clip(v, 140);
         if (cleaned) translations[k] = cleaned;
       }
     }
   }
   const enabledLanguages = Array.isArray(raw.enabledLanguages)
-    ? raw.enabledLanguages.filter((c) => typeof c === 'string' && /^[a-z]{2}$/.test(c)).slice(0, 12)
+    ? raw.enabledLanguages.filter((c) => typeof c === 'string' && LANG_CODE_REGEX.test(c)).slice(0, 140)
     : [];
 
   return {
     v: 1,
     createdAt: new Date().toISOString(),
     phrase: clip(raw.phrase, 60),
-    sourceLang: /^[a-z]{2}$/.test(raw.sourceLang) ? raw.sourceLang : 'en',
+    sourceLang: LANG_CODE_REGEX.test(raw.sourceLang) ? raw.sourceLang : 'en',
     translations,
     enabledLanguages,
     meta: {
@@ -67,17 +69,18 @@ function sanitizeShareRecord(raw) {
     },
     settings: {
       mode: ['chiaroscuro', 'relief', 'inverted'].includes(raw.settings?.mode) ? raw.settings.mode : 'chiaroscuro',
-      targetPhrases: Math.min(12000, Math.max(5000, Math.round(Number(raw.settings?.targetPhrases) || 6500))),
-      density: Math.min(1.5, Math.max(0.65, Number(raw.settings?.density) || 1.0)),
+      colorMode: raw.settings?.colorMode === 'mono' ? 'mono' : 'color',
+      targetPhrases: Math.min(26000, Math.max(5000, Math.round(Number(raw.settings?.targetPhrases) || 11000))),
+      density: Math.min(1.75, Math.max(0.65, Number(raw.settings?.density) || 1.25)),
       fontSizeScale: Math.min(1.4, Math.max(0.7, Number(raw.settings?.fontSizeScale) || 1.0)),
       multilingual: raw.settings?.multilingual !== false,
-      originalShare: Math.min(1, Math.max(0.05, Number(raw.settings?.originalShare) || 0.25)),
+      originalShare: Math.min(1, Math.max(0.04, Number(raw.settings?.originalShare) || 0.12)),
       seed: Math.abs(Math.round(Number(raw.settings?.seed) || 2026)) % 1000000
     },
     grid: {
       w: Number(raw.grid.w),
       h: Number(raw.grid.h),
-      enc: raw.grid.enc === 'raw' ? 'raw' : 'deflate-delta',
+      enc: ALLOWED_ENCODINGS.has(raw.grid.enc) ? raw.grid.enc : 'deflate-delta',
       data: raw.grid.data
     }
   };

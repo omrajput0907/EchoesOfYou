@@ -238,7 +238,7 @@ export function ShareModal({
           </div>
 
           <div className="crop-privacy-note">
-            Privacy &amp; view-only guarantee: Recipients <strong>never</strong> receive your original photograph or any editing tools — only a compact grayscale intensity map, your words, and translations rendered purely as interactive typography.
+            Privacy &amp; view-only guarantee: Recipients <strong>never</strong> receive your original photograph or any editing tools — only a compact low-resolution color/luminance map, your words, and translations rendered purely as interactive typography.
           </div>
 
           {result && (

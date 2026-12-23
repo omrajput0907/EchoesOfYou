@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import { LANGUAGES, MAX_TEXT_LENGTH } from '../core/phrases.js';
 
 export function ControlsDrawer({
@@ -19,6 +19,8 @@ export function ControlsDrawer({
   onTextChange,
   onTxtUpload,
   onToggleLanguage,
+  onSetLanguageCount,
+  onSetLanguagePreset,
   onEditTranslation,
   onTranslateAll,
   onSettingChange,
@@ -26,8 +28,21 @@ export function ControlsDrawer({
   onOpenShare,
   onExport
 }) {
+  const [langFilter, setLangFilter] = useState('');
+  const [showAllLangs, setShowAllLangs] = useState(false);
   const len = userText.length;
   const nearLimit = len >= Math.floor(MAX_TEXT_LENGTH * 0.85);
+
+  const filteredLanguages = useMemo(() => {
+    const q = langFilter.trim().toLowerCase();
+    if (!q) return showAllLangs ? LANGUAGES : LANGUAGES.slice(0, 32);
+    return LANGUAGES.filter((l) =>
+      l.name.toLowerCase().includes(q) ||
+      l.nativeName.toLowerCase().includes(q) ||
+      l.code.toLowerCase().includes(q) ||
+      (l.script && l.script.toLowerCase().includes(q))
+    );
+  }, [langFilter, showAllLangs]);
 
   const renderStatus = (code) => {
     const isSrc = code === sourceLang;
@@ -125,13 +140,42 @@ export function ControlsDrawer({
             <div className="multilingual-panel">
               <div className="slider-row">
                 <div className="slider-row__head">
+                  <label className="control-label" htmlFor="languageCountSlider">Number of Languages</label>
+                  <span className="slider-value">{enabledLanguages.length} / {LANGUAGES.length}</span>
+                </div>
+                <input
+                  type="range"
+                  id="languageCountSlider"
+                  min={1}
+                  max={LANGUAGES.length}
+                  step={1}
+                  value={Math.max(1, Math.min(LANGUAGES.length, enabledLanguages.length))}
+                  onChange={(e) => onSetLanguageCount?.(parseInt(e.target.value, 10))}
+                />
+                <div className="source-actions" style={{ marginTop: '0.45rem', flexWrap: 'wrap', gap: '0.3rem' }}>
+                  {[1, 5, 12, 32, 64, LANGUAGES.length].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`btn btn--ghost btn--xs${enabledLanguages.length === n ? ' is-active' : ''}`}
+                      onClick={() => onSetLanguageCount?.(n)}
+                    >
+                      {n === LANGUAGES.length ? `All ${n}` : n}
+                    </button>
+                  ))}
+                </div>
+                <p className="control-note">Detail stays locked at the same crisp resolution regardless of how many languages you choose.</p>
+              </div>
+
+              <div className="slider-row">
+                <div className="slider-row__head">
                   <label className="control-label" htmlFor="originalShareSlider">Original Language Share</label>
                   <span className="slider-value">{Math.round(settings.originalShare * 100)}%</span>
                 </div>
                 <input
                   type="range"
                   id="originalShareSlider"
-                  min={10}
+                  min={5}
                   max={100}
                   step={5}
                   value={Math.round(settings.originalShare * 100)}
@@ -150,8 +194,23 @@ export function ControlsDrawer({
                 </button>
               </div>
 
+              <div className="source-actions" style={{ marginBottom: '0.45rem' }}>
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => onSetLanguagePreset?.('core')}>Core 32</button>
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => onSetLanguagePreset?.('all')}>All {LANGUAGES.length}</button>
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => onSetLanguagePreset?.('clear')}>Clear</button>
+              </div>
+
+              <input
+                type="text"
+                className="text-field"
+                style={{ marginBottom: '0.5rem', fontSize: '0.76rem', padding: '0.38rem 0.6rem' }}
+                placeholder={`Filter ${LANGUAGES.length} languages or scripts (e.g. arabic, tamil, cyrillic)…`}
+                value={langFilter}
+                onChange={(e) => setLangFilter(e.target.value)}
+              />
+
               <div className="lang-editor-list" aria-label="Edit and toggle language translations">
-                {LANGUAGES.map((lang) => {
+                {filteredLanguages.map((lang) => {
                   const isSrc = lang.code === sourceLang;
                   const checked = isSrc || enabledLanguages.includes(lang.code);
                   const st = renderStatus(lang.code);
@@ -187,13 +246,44 @@ export function ControlsDrawer({
                     </div>
                   );
                 })}
+                {!langFilter.trim() && !showAllLangs && LANGUAGES.length > 32 && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--xs"
+                    style={{ marginTop: '0.35rem' }}
+                    onClick={() => setShowAllLangs(true)}
+                  >
+                    Show all {LANGUAGES.length} languages…
+                  </button>
+                )}
               </div>
-              <p className="control-note">Auto-translated via MyMemory API (no key needed). Edit any language directly or uncheck to exclude it.</p>
+              <p className="control-note">Built-in 127-language phrasebook for common words + live MyMemory translation for custom phrases. Edit any language directly or uncheck to exclude it.</p>
             </div>
           )}
         </section>
 
         <section className="control-group">
+          <div className="control-group__header">
+            <span className="control-label">Color Style</span>
+          </div>
+          <div className="segmented segmented--two" role="radiogroup" aria-label="Color rendering mode" style={{ marginBottom: '0.85rem' }}>
+            {[
+              { id: 'color', label: 'Color' },
+              { id: 'mono', label: 'Monochrome' }
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`segmented__btn${(settings.colorMode || 'color') === opt.id ? ' is-active' : ''}`}
+                role="radio"
+                aria-checked={(settings.colorMode || 'color') === opt.id}
+                onClick={() => onSettingChange('colorMode', opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <div className="control-group__header">
             <span className="control-label">Tone Mapping</span>
           </div>
@@ -223,12 +313,12 @@ export function ControlsDrawer({
               type="range"
               id="phraseCountSlider"
               min={5000}
-              max={12000}
-              step={250}
+              max={26000}
+              step={500}
               value={settings.targetPhrases}
               onChange={(e) => onSettingChange('targetPhrases', parseFloat(e.target.value))}
             />
-            <div className="slider-scale"><span>5,000 min</span><span>12,000</span></div>
+            <div className="slider-scale"><span>5,000 min</span><span>26,000 ultra-detail</span></div>
           </div>
 
           <div className="slider-row">
@@ -240,7 +330,7 @@ export function ControlsDrawer({
               type="range"
               id="densitySlider"
               min={0.7}
-              max={1.45}
+              max={1.65}
               step={0.05}
               value={settings.density}
               onChange={(e) => onSettingChange('density', parseFloat(e.target.value))}
